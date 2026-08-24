@@ -4,14 +4,13 @@
   "private": true,
   "scripts": {
     "dev": "next dev --webpack",
-    "build": "next build",
+    "build": "next build --webpack",
     "start": "next start",
     "lint": "eslint"
   },
   "dependencies": {
     "@ultralytics/yolo": "^0.0.38",
     "next": "16.3.2",
-    "onnxruntime-web": "^1.20.0",
     "react": "19.2.8",
     "react-dom": "19.2.8"
   },
