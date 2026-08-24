@@ -29,6 +29,7 @@ export default function CameraPage() {
 
   const [isCameraActive, setIsCameraActive] = useState(false);
   const [modelLoaded, setModelLoaded] = useState(false);
+  const [modelStatusText, setModelStatusText] = useState('Loading YOLO...');
   const [alertLogs, setAlertLogs] = useState([]);
 
   // Interactive drawing states
@@ -39,7 +40,7 @@ export default function CameraPage() {
   const dragStart = useRef(null);
   const dragCurrent = useRef(null);
 
-  // Background detection cache & WASM mutex lock
+  // Background detections cache & WASM mutex lock
   const latestBoxesRef = useRef([]);
   const isInferencingRef = useRef(false);
 
@@ -58,7 +59,7 @@ export default function CameraPage() {
     zonesRef.current = zones;
   }, [zones]);
 
-  // Clean Telegram Alert Dispatcher (No Overlays)
+  // Clean Telegram Alert Dispatcher
   const triggerTelegramAlert = useCallback(async (zoneKey, durationSeconds) => {
     const zoneConfig = ZONE_SETTINGS[zoneKey];
     let imageBase64 = null;
@@ -97,47 +98,79 @@ export default function CameraPage() {
     }
   }, []);
 
-  // 1. Initialize Camera Feed & YOLO Model (yolo26n.onnx)
+  // 1. Initialize Webcam Feed (Resilient fallback constraints)
   useEffect(() => {
     let stream = null;
+    let isMounted = true;
 
-    async function setup() {
+    async function initCamera() {
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
             width: { ideal: 1280 },
             height: { ideal: 720 },
-            frameRate: { ideal: 30 },
           },
           audio: false,
         });
 
-        if (videoRef.current) {
+        if (videoRef.current && isMounted) {
           videoRef.current.srcObject = stream;
-          videoRef.current.onloadedmetadata = () => {
-            videoRef.current.play();
-            setIsCameraActive(true);
-          };
+          await videoRef.current.play();
+          setIsCameraActive(true);
         }
-
-        const { YOLO } = await import('@ultralytics/yolo');
-        const yolo = await YOLO.load('/models/yolo26n.onnx');
-        modelRef.current = yolo;
-        setModelLoaded(true);
       } catch (err) {
-        console.error('Setup error:', err);
+        console.error('Camera initialization error:', err);
+        // Fallback to default constraints if custom resolution fails
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+          if (videoRef.current && isMounted) {
+            videoRef.current.srcObject = stream;
+            await videoRef.current.play();
+            setIsCameraActive(true);
+          }
+        } catch (fallbackErr) {
+          console.error('Camera fallback failed:', fallbackErr);
+        }
       }
     }
 
-    setup();
+    initCamera();
 
     return () => {
+      isMounted = false;
       if (stream) stream.getTracks().forEach((track) => track.stop());
-      if (animationFrameId.current) cancelAnimationFrame(animationFrameId.current);
     };
   }, []);
 
-  // 2. High-Speed 60 FPS Visual Render Loop (Zero Latency Video Output)
+  // 2. Initialize YOLO Model in Parallel
+  useEffect(() => {
+    let isMounted = true;
+
+    async function initModel() {
+      try {
+        const { YOLO } = await import('@ultralytics/yolo');
+        const yolo = await YOLO.load('/models/yolo26n.onnx');
+        if (isMounted) {
+          modelRef.current = yolo;
+          setModelLoaded(true);
+          setModelStatusText('YOLO (yolo26n.onnx) Active');
+        }
+      } catch (err) {
+        console.error('Model load error:', err);
+        if (isMounted) {
+          setModelStatusText('Model Load Failed');
+        }
+      }
+    }
+
+    initModel();
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  // 3. High-Speed 60 FPS Visual Render Loop
   useEffect(() => {
     if (!isCameraActive) return;
 
@@ -153,10 +186,9 @@ export default function CameraPage() {
           canvas.height = video.videoHeight || 720;
         }
 
-        // Draw live video feed
         ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
-        // Draw monitoring zones
+        // Draw user-drawn zones
         ['gate', 'bike'].forEach((zoneKey) => {
           const zoneCoords = zonesRef.current[zoneKey];
           const config = ZONE_SETTINGS[zoneKey];
@@ -179,7 +211,7 @@ export default function CameraPage() {
           }
         });
 
-        // Draw active drag selection box
+        // Draw active drag outline
         if (isDragging.current && dragStart.current && dragCurrent.current) {
           const x = Math.min(dragStart.current.x, dragCurrent.current.x) * canvas.width;
           const y = Math.min(dragStart.current.y, dragCurrent.current.y) * canvas.height;
@@ -193,7 +225,7 @@ export default function CameraPage() {
           ctx.setLineDash([]);
         }
 
-        // Draw all recognized objects using normalized ratio coordinates
+        // Draw bounding boxes for all recognized objects
         const boxes = latestBoxesRef.current;
         boxes.forEach((box) => {
           const className = box.name || box.class || 'object';
@@ -232,12 +264,11 @@ export default function CameraPage() {
     };
   }, [isCameraActive]);
 
-  // 3. Ultra-Fast Background AI Worker with Dedicated 640px Inference Buffer
+  // 4. Background AI Worker with Dedicated 640px Inference Buffer
   useEffect(() => {
     if (!isCameraActive || !modelLoaded) return;
     let isActive = true;
 
-    // Dedicated offscreen downscaled canvas for lightweight inference
     const inferCanvas = document.createElement('canvas');
     inferCanvas.width = 640;
     inferCanvas.height = 360;
@@ -250,13 +281,11 @@ export default function CameraPage() {
         if (video && video.readyState >= 2 && modelRef.current && !isInferencingRef.current) {
           isInferencingRef.current = true;
           try {
-            // Draw downscaled frame for rapid processing
             inferCtx.drawImage(video, 0, 0, 640, 360);
 
             const results = await modelRef.current.predict(inferCanvas, { conf: 0.22, iou: 0.45 });
             const rawBoxes = results?.boxes || (Array.isArray(results) ? results : []);
 
-            // Normalize coordinates to 0.0 - 1.0 ratios
             const normalizedBoxes = [];
             const personsInZones = { gate: false, bike: false };
             const now = Date.now();
@@ -307,7 +336,7 @@ export default function CameraPage() {
 
             latestBoxesRef.current = normalizedBoxes;
 
-            // Update Zone Presence & Trigger Alerts
+            // Timer & Alert Logic (Person Only)
             const currentZoneData = { gate: { present: false, seconds: 0 }, bike: { present: false, seconds: 0 } };
 
             ['gate', 'bike'].forEach((zoneKey) => {
@@ -356,7 +385,6 @@ export default function CameraPage() {
           }
         }
 
-        // Small yield keeps thread completely free for visual rendering
         await new Promise((resolve) => setTimeout(resolve, 30));
       }
     };
@@ -368,7 +396,7 @@ export default function CameraPage() {
     };
   }, [isCameraActive, modelLoaded, triggerTelegramAlert]);
 
-  // Mouse Handlers for Custom Zone Drawing
+  // Mouse Handlers for Drawing Custom Zones
   const getCanvasCoords = (e) => {
     const canvas = canvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
@@ -436,9 +464,7 @@ export default function CameraPage() {
                 modelLoaded ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
               }`}
             />
-            <span className="text-sm font-medium text-slate-300">
-              {modelLoaded ? 'YOLO (yolo26n.onnx) Active' : 'Loading Model...'}
-            </span>
+            <span className="text-sm font-medium text-slate-300">{modelStatusText}</span>
           </div>
         </header>
 
